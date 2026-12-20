@@ -1,0 +1,12 @@
+build/
+*.o
+*.a
+*.so
+*.clm
+*.gguf
+*.vault
+*.tmp
+cyclelock-infer
+rng-probe
+test-infer
+*-tcc
