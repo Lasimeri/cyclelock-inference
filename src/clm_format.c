@@ -141,6 +141,30 @@ static void unpack_vault(const uint8_t raw[ARAKM_VAULT_BYTES], arakm_vault_t *v)
     memcpy(v->tag,           raw + 160, 16);
 }
 
+static int derive_hedged_nonce(const uint8_t k_model[32], uint32_t domain_id,
+                               uint32_t idx, uint8_t nonce_out[12]) {
+    uint8_t os12[12], dig[64];
+    uint64_t hw64 = 0ULL;
+    if (!arakm_os_getrandom(os12, sizeof(os12))) return 0;
+    if (!arakm_hw_rdrand64(&hw64, NULL)) return 0;
+    uint8_t meta[16];
+    store32_le(meta + 0, domain_id);
+    store32_le(meta + 4, idx);
+    store64_le(meta + 8, hw64);
+    arakm_sha3_512_ctx_t h;
+    arakm_sha3_512_init(&h);
+    arakm_sha3_512_update(&h, (const uint8_t *)"CLM-v1-NONCE-HEDGE", 18);
+    arakm_sha3_512_update(&h, k_model, 32);
+    arakm_sha3_512_update(&h, meta, sizeof(meta));
+    arakm_sha3_512_update(&h, os12, sizeof(os12));
+    arakm_sha3_512_final(&h, dig);
+    memcpy(nonce_out, dig, 12);
+    arakm_secure_wipe(os12, sizeof(os12));
+    arakm_secure_wipe(meta, sizeof(meta));
+    arakm_secure_wipe(dig, sizeof(dig));
+    return 1;
+}
+
 int clm_encrypt_gguf_to_file(const char *gguf_path, const char *clm_path,
                              const char *passphrase, uint32_t kdf_kib) {
     FILE *gf = fopen(gguf_path, "rb");
@@ -315,11 +339,22 @@ int clm_encrypt_gguf_to_file(const char *gguf_path, const char *clm_path,
     for (uint32_t i = 0; i < hp.n_merges; i++) free(merge_strs[i]);
     free(merge_strs);
 
-    /* Generate fresh 256-bit Master Model Key K_model from active silicon RNG + enroll ARAKM v2 header */
-    uint8_t burst[64], k_model[32];
+    /* Generate fresh 256-bit Master Model Key K_model hedged with active silicon RNG + passphrase KDF */
+    uint8_t burst[64], pass_hedge[64], km_dig[64], k_model[32];
     if (!arakm_harvest_entropy_burst(burst, NULL)) { free(vblob); free(srcs); fclose(gf); return 0; }
-    memcpy(k_model, burst, 32);
+    arakm_memhard_kdf((const uint8_t *)passphrase, strlen(passphrase), burst, pass_hedge, 64U);
+    {
+        arakm_sha3_512_ctx_t kh;
+        arakm_sha3_512_init(&kh);
+        arakm_sha3_512_update(&kh, (const uint8_t *)"CLM-v1-KMODEL-HEDGE", 19);
+        arakm_sha3_512_update(&kh, burst, 64);
+        arakm_sha3_512_update(&kh, pass_hedge, 64);
+        arakm_sha3_512_final(&kh, km_dig);
+        memcpy(k_model, km_dig, 32);
+    }
     arakm_secure_wipe(burst, sizeof(burst));
+    arakm_secure_wipe(pass_hedge, sizeof(pass_hedge));
+    arakm_secure_wipe(km_dig, sizeof(km_dig));
 
     arakm_vault_t vault;
     if (arakm_enroll(&vault, (const uint8_t *)passphrase, strlen(passphrase), k_model, kdf_kib) != ARAKM_OK) {
@@ -328,11 +363,11 @@ int clm_encrypt_gguf_to_file(const char *gguf_path, const char *clm_path,
         return 0;
     }
 
-    /* Derive subkeys for metadata+vocab and tensor table */
+    /* Derive subkeys for metadata+vocab and tensor table + hedged nonces */
     uint8_t k_meta[32], k_tbl[32], n_meta[12], n_tbl[12];
     arakm_hkdf_sha3_512(vault.vault_salt, 16, k_model, 32, (const uint8_t *)"CLM-v1-META",  11, k_meta, 32);
     arakm_hkdf_sha3_512(vault.vault_salt, 16, k_model, 32, (const uint8_t *)"CLM-v1-TABLE", 12, k_tbl,  32);
-    if (!arakm_os_getrandom(n_meta, 12) || !arakm_os_getrandom(n_tbl, 12)) {
+    if (!derive_hedged_nonce(k_model, 1U, 0U, n_meta) || !derive_hedged_nonce(k_model, 2U, 0U, n_tbl)) {
         arakm_secure_wipe(k_model, 32); free(vblob); free(srcs); fclose(gf); return 0;
     }
 
@@ -391,7 +426,7 @@ int clm_encrypt_gguf_to_file(const char *gguf_path, const char *clm_path,
         }
         uint8_t tk[32], aad[96];
         derive_tensor_key(k_model, i, td->name, tk);
-        if (!arakm_os_getrandom(td->nonce, 12)) { close(fd); unlink(tmp_path); return 0; }
+        if (!derive_hedged_nonce(k_model, 3U, i, td->nonce)) { close(fd); unlink(tmp_path); return 0; }
         build_tensor_aad(td, i, aad);
 
         uint8_t *pt_buf = (uint8_t *)malloc((size_t)td->nbytes);
@@ -651,8 +686,9 @@ int clm_load_encrypted(const char *clm_path, const char *passphrase,
     }
 
     uint8_t k_meta[32], k_tbl[32];
-    arakm_hkdf_sha3_512(m->vault.vault_salt, 16, k_model, 32, (const uint8_t *)"CLM-v1-META",  11, k_meta, 32);
-    arakm_hkdf_sha3_512(m->vault.vault_salt, 16, k_model, 32, (const uint8_t *)"CLM-v1-TABLE", 12, k_tbl,  32);
+    arakm_hkdf_sha3_512(m->vault.vault_salt, 16, k_model, 32, (const uint8_t *)"CLM-v1-META",      11, k_meta,             32);
+    arakm_hkdf_sha3_512(m->vault.vault_salt, 16, k_model, 32, (const uint8_t *)"CLM-v1-TABLE",     12, k_tbl,              32);
+    arakm_hkdf_sha3_512(m->vault.vault_salt, 16, k_model, 32, (const uint8_t *)"CLM-v1-SESS-BIND", 16, m->session_kdf_key, 32);
 
     /* Decrypt & authenticate metadata + tokenizer */
     uint8_t *meta_ct = (uint8_t *)malloc((size_t)meta_len);
@@ -733,6 +769,7 @@ int clm_load_encrypted(const char *clm_path, const char *passphrase,
 void clm_model_free(clm_model_t *m) {
     clm_tok_free(&m->tok);
     arakm_secure_wipe(m->tensor_keys, sizeof(m->tensor_keys));
+    arakm_secure_wipe(m->session_kdf_key, sizeof(m->session_kdf_key));
     if (m->tensors) {
         arakm_secure_wipe(m->tensors, (size_t)m->n_tensors * sizeof(clm_tensor_desc_t));
         free(m->tensors);

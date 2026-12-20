@@ -84,6 +84,7 @@ typedef struct {
     uint32_t           n_tensors;
     clm_tensor_desc_t *tensors;
     uint8_t            tensor_keys[CLM_MAX_TENSORS][32]; /* Per-tensor ChaCha20 keys */
+    uint8_t            session_kdf_key[32]; /* K_model-bound secret mixed into CPU/CUDA session_state */
     uint8_t           *enc_arena;      /* 100% ENCRYPTED weight bytes resident in RAM */
     size_t             enc_arena_len;
     clm_tokenizer_t    tok;
@@ -142,10 +143,13 @@ typedef struct {
     uint64_t session_cycle;
     /* Encrypted full-attention KV slots: [n_full_layers * max_seq], each slot = 2 * kv_dim floats */
     clm_enc_slot_t *kv_slots;
+    uint64_t       *kv_exp_cycle;   /* Anti-rollback expected monotonic cycle per KV slot */
     size_t          kv_slot_bytes;
     /* Encrypted DeltaNet states: [n_recr_layers * 16] per-head 64 KiB slots + [n_recr_layers] conv1d slots */
     clm_enc_slot_t *ssm_slots;      /* n_recr_layers * ssm_dt_rank per-head 64 KiB encrypted states */
+    uint64_t       *ssm_exp_cycle;  /* Anti-rollback expected monotonic cycle per SSM head */
     clm_enc_slot_t *conv_slots;     /* n_recr_layers encrypted conv1d history slots */
+    uint64_t       *conv_exp_cycle; /* Anti-rollback expected monotonic cycle per Conv1D layer */
     uint32_t        ssm_n_heads;
     size_t          ssm_head_bytes; /* 128*128*4 = 65,536 B per head */
     size_t          ssm_conv_bytes; /* 3*6144*4  = 73,728 B per layer */

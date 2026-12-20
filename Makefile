@@ -31,6 +31,12 @@ rng-probe: tools/rng_probe.c build/libclminfer.a
 test-infer: tests/test_infer.c build/libclminfer.a
 	$(CC) $(CFLAGS) $< build/libclminfer.a -o $@ $(LDFLAGS)
 
+test-adversarial-rng: tests/test_adversarial_rng.c $(LIB_SRCS)
+	$(CC) $(CFLAGS) -DCLM_ADVERSARIAL_HOOKS $(LIB_SRCS) tests/test_adversarial_rng.c -o $@ $(LDFLAGS)
+
+test-adversarial-rng-tcc: tests/test_adversarial_rng.c $(LIB_SRCS)
+	$(TCC) $(TCCFLAGS) -DCLM_ADVERSARIAL_HOOKS $(LIB_SRCS) tests/test_adversarial_rng.c -o $@ $(LDFLAGS)
+
 tcc:
 	$(TCC) $(TCCFLAGS) $(LIB_SRCS) tools/clm_tool.c -o cyclelock-infer-tcc $(LDFLAGS)
 	$(TCC) $(TCCFLAGS) $(LIB_SRCS) tools/rng_probe.c -o rng-probe-tcc $(LDFLAGS)
@@ -44,4 +50,5 @@ check-tcc: tcc
 
 clean:
 	rm -rf build cyclelock-infer rng-probe test-infer \
-	       cyclelock-infer-tcc rng-probe-tcc test-infer-tcc
+	       cyclelock-infer-tcc rng-probe-tcc test-infer-tcc \
+	       test-adversarial-rng test-adversarial-rng-tcc

@@ -80,17 +80,27 @@ Tested on bare-metal `AMD Ryzen 7 5800X` (8C/16T Zen 3, AVX2+FMA+F16C, Linux `7.
 | :--- | :---: | :---: |
 | Prompt 1 (`"The capital of France is"`, `24` tokens) | **`24/24` exact char-for-char match** | Reference oracle |
 | Prompt 2 (`"Write a C function to compute Fibonacci numbers:"`, `32` tokens) | **`32/32` exact char-for-char match** | Reference oracle |
-| CPU Decode Throughput (`8` threads, optimal physical core count) | **`8.34`--`8.39 tok/s`** (`119.22`--`119.90 ms/tok`, **`57.6%`** of plain) | `14.47`--`14.57 tok/s` (`68.63`--`69.12 ms/tok`) |
+| CPU Decode Throughput (`8` threads, optimal physical core count) | **`8.63`--`8.80 tok/s`** (`8.74` median, `114.4` ms/tok, **`60.0%`** of plain) | `14.47`--`14.57 tok/s` (`68.63`--`69.12 ms/tok`) |
 | CPU Decode Throughput (`12` threads / `16` SMT threads) | `8.31 tok/s` (`12T`) / `1.05 tok/s` (`16T`, L1d SMT tile + barrier thrash) | N/A (`8T` optimal) |
 | Encrypted Container Creation (`2.0 GB` GGUF -> `1.9 GiB` `.clm`, `16 MiB` ROMix) | `4,147.97 ms` (`0` plaintext leaks on disk) | N/A |
 | Encrypted Load + `320`-Tensor In-Place Poly1305 Verify | `1,115`--`1,122 ms` (weights remain ciphertext in RAM) | `367.02 ms` (plaintext `mmap`) |
 | Mid-Run RAM Ciphertext Entropy Audit | Weights `1,908.35 MiB` `H1=8.0000 b/B` (`MCV=7.9705`); KV `H1=7.9998`; SSM `19.27 MiB` `H1=8.0000` | Plaintext weights & KV |
-| Tamper Injection (`1-bit` SSM head + `1-bit` Conv1D + `1-bit` KV + wrong pass) | **`4/4` blocked fail-closed** | Unauthenticated |
+| Tamper & Rollback Injection (`1-bit` SSM/Conv1D/KV + Snapshot Rollback + wrong pass) | **`5/5` blocked fail-closed** | Unauthenticated |
+| Adversarial RNG-Injection Suite (`test-adversarial-rng`, CPU `21` vectors) | **`21/21` PASS** (`0` production hook symbols) | N/A |
 
 ### Optimization Progression Measured on Target Silicon
 
 * Initial single-threaded `1.07 MiB` SSM encryption + byte-wise volatile wipe: `3.71 tok/s` (`269.60 ms/tok`).
-* Vectorized `arakm_secure_wipe` (`memset` + compiler memory barrier) + `16`-way parallel per-head (`64 KiB`) encrypted SSM states + `2x` dual-accumulator AVX2+FMA `Q8_0` dot product: **`8.39 tok/s` (`119.22 ms/tok`, `2.26x` speedup)** while shrinking peak transient plaintext SSM state per core from `1.07 MiB` down to `64 KiB`.
+* Vectorized `arakm_secure_wipe` (`memset` + compiler memory barrier) + `16`-way parallel per-head (`64 KiB`) encrypted SSM states + `2x` dual-accumulator AVX2+FMA `Q8_0` dot product + hedged `HKDF-SHA3-512` slot key+nonce derivation (eliminating per-slot `getrandom` syscalls): **`8.74 tok/s` median (`8.63`--`8.80 tok/s`, `2.36x` speedup)** while shrinking peak transient plaintext SSM state per core from `1.07 MiB` down to `64 KiB`.
+
+### RNG-Injection & Anti-Rollback Hardening (V1--V5)
+
+* **V1 (`session_kdf_key` Binding):** `session_state` mixes both live silicon entropy and a secret `K_model`-derived key + monotonic session counter, preventing session key recovery even under total RNG compromise.
+* **V2 (6-Invariant Per-Stream RNG Gate):** Independent health verification across `RDRAND`, `RDSEED`, and `getrandom(2)` (RCT + 256-bin APT + distinct words/bytes + per-bit-lane stuck/bias check + affine/XOR first-difference + periodic cycle detector + cross-source anti-mirroring + cross-call replay cache).
+* **V3 (Passphrase-Hedged `K_model` & Synthetic Nonces):** `K_model` hedges entropy with passphrase ROMix; all container and slot nonces use key+hardware-hedged `SHA3-512` / `HKDF-SHA3-512`.
+* **V4 (Monotonic Anti-Rollback):** Enforces expected monotonic `cycle_id` and `epoch_id` on every KV, Conv1D, and SSM slot open (blocks snapshot rollback and cross-slot swaps).
+* **V5 (Secret-Hedged Vault Ratchet):** Vault genesis and epoch ratchets mix secret `(k_user || k_hw)` with `fresh_entropy`.
+* Verified **`21/21` PASS** via isolated `make test-adversarial-rng` (`-DCLM_ADVERSARIAL_HOOKS`, verified `0` hook symbols in production `cyclelock-infer`).
 
 ---
 
@@ -102,8 +112,9 @@ Tested on bare-metal `AMD Ryzen 7 5800X` (8C/16T Zen 3, AVX2+FMA+F16C, Linux `7.
 make all          # Build libclminfer.a, cyclelock-infer, rng-probe, test-infer
 make check        # Run standalone SHA3-512, ChaCha20-Poly1305, AVX2, Golay, ARAKM tests
 
-make tcc          # Build portable scalar binaries via tcc -Wall -Werror
-make check-tcc    # Run standalone test suite under tcc
+make tcc                  # Build portable scalar binaries via tcc -Wall -Werror
+make check-tcc            # Run standalone test suite under tcc
+make test-adversarial-rng # Build isolated 21-vector adversarial RNG-injection harness
 ```
 
 ### Encrypt a Model & Run Encrypted CPU Inference

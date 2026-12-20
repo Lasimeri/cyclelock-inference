@@ -9,4 +9,5 @@ build/
 cyclelock-infer
 rng-probe
 test-infer
+test-adversarial-rng
 *-tcc

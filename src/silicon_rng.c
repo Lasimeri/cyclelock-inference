@@ -8,6 +8,15 @@
 #include <string.h>
 #include <sys/random.h>
 #include <time.h>
+#include <unistd.h>
+
+#ifdef CLM_ADVERSARIAL_HOOKS
+static arakm_rng_hooks_t g_adv_hooks = { NULL, NULL, NULL, NULL, NULL };
+void arakm_set_adversarial_hooks(const arakm_rng_hooks_t *hooks) {
+    if (hooks) g_adv_hooks = *hooks;
+    else memset(&g_adv_hooks, 0, sizeof(g_adv_hooks));
+}
+#endif
 
 static void cpuid_ex(uint32_t leaf, uint32_t sub,
                      uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
@@ -28,6 +37,9 @@ static int g_rdpru_tested = 0;
 static int g_rdpru_usable = 0;
 
 uint64_t arakm_rdtscp_fenced(void) {
+#ifdef CLM_ADVERSARIAL_HOOKS
+    if (g_adv_hooks.rdtscp) return g_adv_hooks.rdtscp();
+#endif
     uint32_t lo, hi, aux;
     __asm__ volatile(
         ".byte 0x0f, 0xae, 0xe8\n\t" /* lfence */
@@ -75,6 +87,9 @@ static int probe_rdpru_safe(void) {
 }
 
 uint64_t arakm_rdpru_aperf(void) {
+#ifdef CLM_ADVERSARIAL_HOOKS
+    if (g_adv_hooks.rdpru_aperf) return g_adv_hooks.rdpru_aperf();
+#endif
     if (probe_rdpru_safe()) return rdpru_aperf_raw();
     return arakm_rdtscp_fenced();
 }
@@ -94,6 +109,9 @@ void arakm_detect_cpu(arakm_cpu_caps_t *caps) {
 }
 
 int arakm_hw_rdrand64(uint64_t *val, uint32_t *retries_out) {
+#ifdef CLM_ADVERSARIAL_HOOKS
+    if (g_adv_hooks.rdrand64) return g_adv_hooks.rdrand64(val, retries_out);
+#endif
     uint64_t r = 0;
     unsigned char ok = 0;
     uint32_t tries = 0;
@@ -113,6 +131,9 @@ int arakm_hw_rdrand64(uint64_t *val, uint32_t *retries_out) {
 }
 
 int arakm_hw_rdseed64(uint64_t *val, uint32_t *retries_out) {
+#ifdef CLM_ADVERSARIAL_HOOKS
+    if (g_adv_hooks.rdseed64) return g_adv_hooks.rdseed64(val, retries_out);
+#endif
     uint64_t r = 0;
     unsigned char ok = 0;
     uint32_t tries = 0;
@@ -132,6 +153,9 @@ int arakm_hw_rdseed64(uint64_t *val, uint32_t *retries_out) {
 }
 
 int arakm_os_getrandom(uint8_t *buf, size_t len) {
+#ifdef CLM_ADVERSARIAL_HOOKS
+    if (g_adv_hooks.os_getrandom) return g_adv_hooks.os_getrandom(buf, len);
+#endif
     size_t got = 0;
     while (got < len) {
         ssize_t r = getrandom(buf + got, len - got, 0);
@@ -165,33 +189,152 @@ static int cmp_u64(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-int arakm_sp800_90b_check(const uint8_t *buf, size_t len,
-                          uint32_t *rct_out, uint32_t *apt_out, uint32_t *stuck_out) {
-    uint32_t run = 1, max_run = 1, apt_max = 0, stuck = 0;
+static inline uint32_t popcnt8_swar(uint8_t b) {
+    uint32_t v = (uint32_t)b;
+    v = v - ((v >> 1) & 0x55U);
+    v = (v & 0x33U) + ((v >> 2) & 0x33U);
+    return (v + (v >> 4)) & 0x0FU;
+}
+
+static int cross_source_overlap(const uint8_t *a, size_t alen,
+                                const uint8_t *b, size_t blen) {
+    size_t na = alen >> 3, nb = blen >> 3;
+    for (size_t i = 0; i < na; i++) {
+        uint64_t wa;
+        memcpy(&wa, a + i * 8U, 8);
+        for (size_t j = 0; j < nb; j++) {
+            uint64_t wb;
+            memcpy(&wb, b + j * 8U, 8);
+            if (wa == wb) return 1;
+        }
+    }
+    return 0;
+}
+
+int arakm_stream_health_check(const uint8_t *buf, size_t len,
+                              uint32_t *rct_out, uint32_t *apt_out, uint32_t *stuck_out) {
+    if (!buf || len < 32U || (len & 7U) != 0U) return 0;
+
+    uint32_t run = 1U, max_run = 1U;
+    uint32_t hist[256];
+    uint32_t diff_seen[256];
+    memset(hist, 0, sizeof(hist));
+    memset(diff_seen, 0, sizeof(diff_seen));
+
+    uint32_t pop_total = 0U;
+    uint32_t bit_cnt[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t  or_acc = buf[0], and_acc = buf[0];
+    hist[buf[0]] = 1U;
+    pop_total += popcnt8_swar(buf[0]);
+    for (int k = 0; k < 8; k++) bit_cnt[k] += (uint32_t)((buf[0] >> k) & 1U);
     for (size_t i = 1; i < len; i++) {
-        if (buf[i] == buf[i - 1]) {
+        uint8_t cur = buf[i];
+        hist[cur]++;
+        or_acc  |= cur;
+        and_acc &= cur;
+        pop_total += popcnt8_swar(cur);
+        for (int k = 0; k < 8; k++) bit_cnt[k] += (uint32_t)((cur >> k) & 1U);
+        diff_seen[(uint8_t)(cur - buf[i - 1])] = 1U;
+        if (cur == buf[i - 1]) {
             if (++run > max_run) max_run = run;
         } else {
-            run = 1;
+            run = 1U;
         }
     }
-    for (size_t off = 0; off + 512U <= len; off += 512U) {
-        uint8_t tgt = buf[off];
-        uint32_t c = 1;
-        for (size_t j = 1; j < 512U; j++) {
-            if (buf[off + j] == tgt) c++;
-        }
-        if (c > apt_max) apt_max = c;
+
+    /* Per-bit-lane stuck/bias check: rejects any fixed bit (e.g. MSB=0) or severe per-lane skew */
+    uint32_t lane_lo = (uint32_t)(len / 8U);
+    uint32_t lane_hi = (uint32_t)(len - lane_lo);
+    if (len == 256U)      { lane_lo = 64U;  lane_hi = 192U; }
+    else if (len == 512U) { lane_lo = 168U; lane_hi = 344U; }
+    else if (len == 64U)  { lane_lo = 8U;   lane_hi = 56U;  }
+    else if (len == 32U)  { lane_lo = 2U;   lane_hi = 30U;  }
+    int bit_lanes_ok = (or_acc == 0xFFU) && (and_acc == 0x00U);
+    for (int k = 0; k < 8; k++) {
+        if (bit_cnt[k] < lane_lo || bit_cnt[k] > lane_hi) bit_lanes_ok = 0;
     }
-    for (size_t off = 0; off + 8U <= len; off += 8U) {
+
+    uint32_t max_bin = 0U, distinct_bytes = 0U, distinct_diffs = 0U;
+    for (int b = 0; b < 256; b++) {
+        if (hist[b] > 0U) {
+            distinct_bytes++;
+            if (hist[b] > max_bin) max_bin = hist[b];
+        }
+        if (diff_seen[b]) distinct_diffs++;
+    }
+
+    /* 64-bit word checks: zero/all-ones, pairwise duplicates, constant linear/XOR stride */
+    size_t nw = len >> 3;
+    uint32_t stuck = 0U, dup_w = 0U, dup_step = 0U;
+    uint64_t prev_w = 0ULL, prev_sub = 0ULL, prev_xor = 0ULL;
+    for (size_t i = 0; i < nw; i++) {
         uint64_t w;
-        memcpy(&w, buf + off, 8);
+        memcpy(&w, buf + i * 8U, 8);
         if (w == 0ULL || w == ~0ULL) stuck++;
+        for (size_t j = 0; j < i; j++) {
+            uint64_t wj;
+            memcpy(&wj, buf + j * 8U, 8);
+            if (w == wj) dup_w++;
+        }
+        if (i >= 1U) {
+            uint64_t dsub = w - prev_w;
+            uint64_t dxor = w ^ prev_w;
+            if (i >= 2U && (dsub == prev_sub || dxor == prev_xor)) dup_step++;
+            prev_sub = dsub;
+            prev_xor = dxor;
+        }
+        prev_w = w;
     }
-    if (rct_out) *rct_out = max_run;
-    if (apt_out) *apt_out = apt_max;
-    if (stuck_out) *stuck_out = stuck;
-    return (max_run < 8U && apt_max < 16U && stuck == 0U);
+
+    /* Periodic cycle detector (catches any repeating period p in 1..len/2) */
+    uint32_t periodic = 0U;
+    size_t win = (len >= 256U) ? 16U : 8U;
+    size_t max_p = len >> 1;
+    for (size_t p = 1U; p <= max_p; p++) {
+        if (p + win <= len && memcmp(buf, buf + p, win) == 0) {
+            periodic = 1U;
+            break;
+        }
+    }
+
+    /* Size-calibrated >= 7-sigma thresholds (false-reject < 2e-7 on true hardware RNG) */
+    uint32_t rct_lim = 8U, bin_lim = 16U, dist_min = 170U, diff_min = 160U;
+    uint32_t pop_lo = 1792U, pop_hi = 2304U;
+    if (len == 256U) {
+        rct_lim = 8U; bin_lim = 12U; dist_min = 110U; diff_min = 100U;
+        pop_lo = 850U; pop_hi = 1198U;
+    } else if (len == 64U) {
+        rct_lim = 6U; bin_lim = 8U; dist_min = 36U; diff_min = 32U;
+        pop_lo = 176U; pop_hi = 336U;
+    } else if (len == 32U) {
+        rct_lim = 5U; bin_lim = 7U; dist_min = 18U; diff_min = 16U;
+        pop_lo = 72U; pop_hi = 184U;
+    } else if (len != 512U) {
+        /* General fallback for arbitrary >=32B multiples of 8 */
+        uint32_t nbits = (uint32_t)(len * 8U);
+        pop_lo = nbits / 4U;
+        pop_hi = (nbits * 3U) / 4U;
+        bin_lim = (uint32_t)(len / 16U) + 6U;
+        dist_min = (len >= 128U) ? 64U : 16U;
+        diff_min = (len >= 128U) ? 64U : 16U;
+    }
+
+    if (rct_out)   *rct_out   = max_run;
+    if (apt_out)   *apt_out   = max_bin;
+    if (stuck_out) *stuck_out = stuck + dup_w + dup_step + periodic + (bit_lanes_ok ? 0U : 1U);
+
+    return (max_run < rct_lim) &&
+           (max_bin < bin_lim) &&
+           (distinct_bytes >= dist_min) &&
+           (distinct_diffs >= diff_min) &&
+           (pop_total >= pop_lo && pop_total <= pop_hi) &&
+           bit_lanes_ok &&
+           (stuck == 0U && dup_w == 0U && dup_step == 0U && periodic == 0U);
+}
+
+int arakm_sp800_90b_check(const uint8_t *buf, size_t len,
+                          uint32_t *rct_out, uint32_t *apt_out, uint32_t *stuck_out) {
+    return arakm_stream_health_check(buf, len, rct_out, apt_out, stuck_out);
 }
 
 /* Isometric 8-bit Thermometer Coding: d_H(thermo8(a), thermo8(b)) == |a - b| exactly */
@@ -253,13 +396,25 @@ static int run_probe_once(arakm_active_probe_t *out, int fault_mode) {
         memset(raw_stream, 0xFF, 256);
     }
 
-    uint32_t rct1, apt1, stk1, rct2, apt2, stk2;
-    int ok1 = arakm_sp800_90b_check(raw_stream, 512, &rct1, &apt1, &stk1);
-    int ok2 = arakm_sp800_90b_check(raw_stream + 512, 512, &rct2, &apt2, &stk2);
-    out->rct_max      = rct1 > rct2 ? rct1 : rct2;
-    out->apt_max      = apt1 > apt2 ? apt1 : apt2;
-    out->stuck_cnt    = stk1 + stk2;
-    out->sp800_90b_ok = (uint32_t)(ok1 && ok2);
+    /* Independent 6-invariant health checks on ALL THREE streams + cross-source anti-mirroring */
+    uint32_t rct1 = 0, apt1 = 0, stk1 = 0;
+    uint32_t rct2 = 0, apt2 = 0, stk2 = 0;
+    uint32_t rct3 = 0, apt3 = 0, stk3 = 0;
+    int ok1 = arakm_stream_health_check(raw_stream,       256U, &rct1, &apt1, &stk1); /* RDRAND */
+    int ok2 = arakm_stream_health_check(raw_stream + 256, 256U, &rct2, &apt2, &stk2); /* RDSEED */
+    int ok3 = arakm_stream_health_check(raw_stream + 512, 512U, &rct3, &apt3, &stk3); /* getrandom */
+    int mirror = cross_source_overlap(raw_stream, 256U, raw_stream + 256, 256U) ||
+                 cross_source_overlap(raw_stream, 256U, raw_stream + 512, 512U) ||
+                 cross_source_overlap(raw_stream + 256, 256U, raw_stream + 512, 512U);
+
+    uint32_t rct_m = rct1 > rct2 ? rct1 : rct2;
+    if (rct3 > rct_m) rct_m = rct3;
+    uint32_t apt_m = apt1 > apt2 ? apt1 : apt2;
+    if (apt3 > apt_m) apt_m = apt3;
+    out->rct_max      = rct_m;
+    out->apt_max      = apt_m;
+    out->stuck_cnt    = stk1 + stk2 + stk3 + (uint32_t)mirror;
+    out->sp800_90b_ok = (uint32_t)(ok1 && ok2 && ok3 && !mirror);
 
     qsort(t_rr, NS, sizeof(uint64_t), cmp_u64);
     qsort(t_rs, NS, sizeof(uint64_t), cmp_u64);
@@ -324,41 +479,99 @@ int arakm_run_active_probe(arakm_active_probe_t *out, int fault_mode) {
     return 0;
 }
 
+static uint8_t  g_last_burst_raw_hash[64];
+static int      g_have_last_burst = 0;
+static uint64_t g_burst_seq = 0ULL;
+
+#ifdef CLM_ADVERSARIAL_HOOKS
+void arakm_reset_replay_cache(void) {
+    arakm_secure_wipe(g_last_burst_raw_hash, sizeof(g_last_burst_raw_hash));
+    g_have_last_burst = 0;
+}
+#endif
+
 int arakm_harvest_entropy_burst(uint8_t out64[64], uint64_t *tsc_stamp_out) {
-    uint64_t words[8];
-    uint8_t  os_buf[32];
+    uint64_t rr[8], rs[4];
+    uint8_t  os_buf[64];
     uint64_t t0 = arakm_rdtscp_fenced();
     uint64_t a0 = arakm_rdpru_aperf();
-    for (int i = 0; i < 4; i++) {
-        if (!arakm_hw_rdrand64(&words[i], NULL)) return 0;
-    }
-    for (int i = 4; i < 6; i++) {
-        if (!arakm_hw_rdseed64(&words[i], NULL)) return 0;
-    }
-    if (!arakm_os_getrandom(os_buf, sizeof(os_buf))) return 0;
-    uint64_t a1 = arakm_rdpru_aperf();
-    uint64_t t1 = arakm_rdtscp_fenced();
-    words[6] = t1 - t0;
-    words[7] = a1 - a0;
-
-    /* Reject stuck 64-bit hardware words immediately */
-    for (int i = 0; i < 6; i++) {
-        if (words[i] == 0ULL || words[i] == ~0ULL) {
-            arakm_secure_wipe(words, sizeof(words));
-            arakm_secure_wipe(os_buf, sizeof(os_buf));
+    for (int i = 0; i < 8; i++) {
+        if (!arakm_hw_rdrand64(&rr[i], NULL)) {
+            arakm_secure_wipe(rr, sizeof(rr));
             return 0;
         }
     }
+    for (int i = 0; i < 4; i++) {
+        if (!arakm_hw_rdseed64(&rs[i], NULL)) {
+            arakm_secure_wipe(rr, sizeof(rr));
+            arakm_secure_wipe(rs, sizeof(rs));
+            return 0;
+        }
+    }
+    if (!arakm_os_getrandom(os_buf, sizeof(os_buf))) {
+        arakm_secure_wipe(rr, sizeof(rr));
+        arakm_secure_wipe(rs, sizeof(rs));
+        return 0;
+    }
+    uint64_t a1 = arakm_rdpru_aperf();
+    uint64_t t1 = arakm_rdtscp_fenced();
+
+    /* Reject frozen/reversed cycle counters or failed independent per-stream health checks */
+    int ok_timing = (t1 > t0) && (a1 > a0);
+    int ok_rr = arakm_stream_health_check((const uint8_t *)rr, sizeof(rr), NULL, NULL, NULL);
+    int ok_rs = arakm_stream_health_check((const uint8_t *)rs, sizeof(rs), NULL, NULL, NULL);
+    int ok_os = arakm_stream_health_check(os_buf, sizeof(os_buf), NULL, NULL, NULL);
+    int mirror = cross_source_overlap((const uint8_t *)rr, sizeof(rr), (const uint8_t *)rs, sizeof(rs)) ||
+                 cross_source_overlap((const uint8_t *)rr, sizeof(rr), os_buf, sizeof(os_buf)) ||
+                 cross_source_overlap((const uint8_t *)rs, sizeof(rs), os_buf, sizeof(os_buf));
+
+    if (!ok_timing || !ok_rr || !ok_rs || !ok_os || mirror) {
+        arakm_secure_wipe(rr, sizeof(rr));
+        arakm_secure_wipe(rs, sizeof(rs));
+        arakm_secure_wipe(os_buf, sizeof(os_buf));
+        return 0;
+    }
+
+    /* Cross-call replay detector on raw multi-source harvest */
+    uint8_t raw_digest[64];
+    arakm_sha3_512_ctx_t rh;
+    arakm_sha3_512_init(&rh);
+    arakm_sha3_512_update(&rh, (const uint8_t *)"CYCLELOCK-v2-RAW", 16);
+    arakm_sha3_512_update(&rh, (const uint8_t *)rr, sizeof(rr));
+    arakm_sha3_512_update(&rh, (const uint8_t *)rs, sizeof(rs));
+    arakm_sha3_512_update(&rh, os_buf, sizeof(os_buf));
+    arakm_sha3_512_final(&rh, raw_digest);
+
+    if (g_have_last_burst && arakm_ct_memeq(raw_digest, g_last_burst_raw_hash, 64)) {
+        arakm_secure_wipe(raw_digest, sizeof(raw_digest));
+        arakm_secure_wipe(rr, sizeof(rr));
+        arakm_secure_wipe(rs, sizeof(rs));
+        arakm_secure_wipe(os_buf, sizeof(os_buf));
+        return 0;
+    }
+
+    uint64_t meta[4];
+    meta[0] = t1 - t0;
+    meta[1] = a1 - a0;
+    meta[2] = ++g_burst_seq;
+    meta[3] = (uint64_t)getpid();
 
     arakm_sha3_512_ctx_t h;
     arakm_sha3_512_init(&h);
     arakm_sha3_512_update(&h, (const uint8_t *)"CYCLELOCK-v2-BURST", 18);
-    arakm_sha3_512_update(&h, (const uint8_t *)words, sizeof(words));
-    arakm_sha3_512_update(&h, os_buf, sizeof(os_buf));
+    arakm_sha3_512_update(&h, raw_digest, 64);
+    if (g_have_last_burst) arakm_sha3_512_update(&h, g_last_burst_raw_hash, 64);
+    arakm_sha3_512_update(&h, (const uint8_t *)meta, sizeof(meta));
     arakm_sha3_512_final(&h, out64);
 
+    memcpy(g_last_burst_raw_hash, raw_digest, 64);
+    g_have_last_burst = 1;
+
     if (tsc_stamp_out) *tsc_stamp_out = t1;
-    arakm_secure_wipe(words, sizeof(words));
+    arakm_secure_wipe(raw_digest, sizeof(raw_digest));
+    arakm_secure_wipe(meta, sizeof(meta));
+    arakm_secure_wipe(rr, sizeof(rr));
+    arakm_secure_wipe(rs, sizeof(rs));
     arakm_secure_wipe(os_buf, sizeof(os_buf));
     return 1;
 }

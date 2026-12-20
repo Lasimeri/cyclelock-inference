@@ -117,6 +117,19 @@ int arakm_enroll(arakm_vault_t *vault,
     arakm_hkdf_sha3_512(vault->vault_salt, 16, r_bytes, sizeof(r_bytes),
                         (const uint8_t *)"ARAKM-v2-HWBIND", 15, k_hw, 64);
     arakm_memhard_kdf(pass, pass_len, vault->vault_salt, k_user, vault->kdf_kib);
+
+    /* Hedge initial ratchet_state & nonce with secret (k_user || k_hw) against RNG injection */
+    uint8_t g_ikm[204], g_mat[76];
+    memcpy(g_ikm,       gen + 16, 76);
+    memcpy(g_ikm +  76, k_user,   64);
+    memcpy(g_ikm + 140, k_hw,     64);
+    arakm_hkdf_sha3_512(vault->vault_salt, 16, g_ikm, sizeof(g_ikm),
+                        (const uint8_t *)"ARAKM-v2-GENHEDGE", 17, g_mat, sizeof(g_mat));
+    memcpy(vault->ratchet_state, g_mat,      64);
+    memcpy(vault->nonce,         g_mat + 64, 12);
+    arakm_secure_wipe(g_ikm, sizeof(g_ikm));
+    arakm_secure_wipe(g_mat, sizeof(g_mat));
+
     derive_kek(k_user, k_hw, vault->ratchet_state, vault->vault_salt, vault->epoch, kek);
     build_aad(vault, aad);
     arakm_aead_seal(kek, vault->nonce, aad, sizeof(aad), dek, 32, vault->wrapped_dek, vault->tag);
@@ -173,11 +186,13 @@ int arakm_unlock_and_ratchet(arakm_vault_t *vault,
         return ARAKM_ERR_AUTH;
     }
 
-    /* Advance 512-bit SHA3-512 forward-secure ratchet with live silicon entropy burst */
-    uint8_t r_ikm[128], next_ep[8], next_mat[76], next_kek[32], next_aad[48];
+    /* Advance 512-bit SHA3-512 forward-secure ratchet hedged with live entropy AND (k_user || k_hw) */
+    uint8_t r_ikm[256], next_ep[8], next_mat[76], next_kek[32], next_aad[48];
     vault->epoch += 1ULL;
-    memcpy(r_ikm,      vault->ratchet_state, 64);
-    memcpy(r_ikm + 64, pr.fresh_entropy,     64);
+    memcpy(r_ikm,       vault->ratchet_state, 64);
+    memcpy(r_ikm +  64, pr.fresh_entropy,     64);
+    memcpy(r_ikm + 128, k_user,               64);
+    memcpy(r_ikm + 192, k_hw,                 64);
     store64_le(next_ep, vault->epoch);
     arakm_hkdf_sha3_512(next_ep, sizeof(next_ep), r_ikm, sizeof(r_ikm),
                         (const uint8_t *)"ARAKM-v2-RATCHET", 16, next_mat, sizeof(next_mat));

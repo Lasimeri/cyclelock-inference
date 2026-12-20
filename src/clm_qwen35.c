@@ -218,17 +218,21 @@ static void matvec_q8_0_enc(const clm_model_t *m, clm_state_t *st, int tid,
 
 /* =========================================================================
  * Thread-Safe Per-Slot ChaCha20-Poly1305 Encrypted KV & Per-Head SSM State
+ * Hardened: HKDF-SHA3-512 hedged key+nonce derivation + anti-rollback cycle check
  * ========================================================================= */
-static void derive_slot_key(const clm_state_t *st, const char *domain,
-                            uint32_t layer, uint32_t slot, uint64_t cycle,
-                            uint8_t key_out[32]) {
-    uint8_t salt[24];
+static void derive_slot_kn(const clm_state_t *st, const char *domain,
+                           uint32_t layer, uint32_t slot, uint64_t epoch, uint64_t cycle,
+                           uint8_t key_out[32], uint8_t nonce_out[12]) {
+    uint8_t salt[24], okm[44];
     store32_le(salt +  0, layer);
     store32_le(salt +  4, slot);
-    store64_le(salt +  8, st->session_epoch);
+    store64_le(salt +  8, epoch);
     store64_le(salt + 16, cycle);
     arakm_hkdf_sha3_512(salt, sizeof(salt), st->session_state, 64,
-                        (const uint8_t *)domain, strlen(domain), key_out, 32);
+                        (const uint8_t *)domain, strlen(domain), okm, sizeof(okm));
+    memcpy(key_out,   okm,      32);
+    memcpy(nonce_out, okm + 32, 12);
+    arakm_secure_wipe(okm, sizeof(okm));
 }
 
 static void build_slot_aad(const char *domain, uint32_t layer, uint32_t slot,
@@ -248,10 +252,8 @@ static void seal_enc_slot_cycle(const clm_state_t *st, clm_enc_slot_t *es,
                                 uint64_t new_cycle, const uint8_t *pt, size_t len) {
     es->epoch_id = st->session_epoch;
     es->cycle_id = new_cycle;
-    uint8_t key[32], aad[32], nmat[12];
-    derive_slot_key(st, domain, layer, slot_idx, new_cycle, key);
-    if (!arakm_os_getrandom(nmat, 12)) abort();
-    memcpy(es->nonce, nmat, 12);
+    uint8_t key[32], aad[32];
+    derive_slot_kn(st, domain, layer, slot_idx, es->epoch_id, new_cycle, key, es->nonce);
     build_slot_aad(domain, layer, slot_idx, es->epoch_id, new_cycle, aad);
     arakm_aead_seal(key, es->nonce, aad, sizeof(aad), pt, len, es->ct, es->tag);
     es->valid = 1;
@@ -259,15 +261,25 @@ static void seal_enc_slot_cycle(const clm_state_t *st, clm_enc_slot_t *es,
 }
 
 static int open_enc_slot(const clm_state_t *st, const clm_enc_slot_t *es, const char *domain,
-                         uint32_t layer, uint32_t slot_idx, uint8_t *pt_out, size_t len) {
+                         uint32_t layer, uint32_t slot_idx, uint64_t expected_cycle,
+                         uint8_t *pt_out, size_t len) {
     if (!es->valid || es->ct_len != len) return 0;
-    uint8_t key[32], aad[32];
-    derive_slot_key(st, domain, layer, slot_idx, es->cycle_id, key);
+    if (es->epoch_id != st->session_epoch || es->cycle_id != expected_cycle) return 0;
+    uint8_t key[32], exp_nonce[12], aad[32];
+    derive_slot_kn(st, domain, layer, slot_idx, es->epoch_id, es->cycle_id, key, exp_nonce);
+    if (!arakm_ct_memeq(es->nonce, exp_nonce, 12)) {
+        arakm_secure_wipe(key, sizeof(key));
+        arakm_secure_wipe(exp_nonce, sizeof(exp_nonce));
+        return 0;
+    }
     build_slot_aad(domain, layer, slot_idx, es->epoch_id, es->cycle_id, aad);
     int ok = arakm_aead_open(key, es->nonce, aad, sizeof(aad), es->ct, len, es->tag, pt_out);
     arakm_secure_wipe(key, sizeof(key));
+    arakm_secure_wipe(exp_nonce, sizeof(exp_nonce));
     return ok;
 }
+
+static uint64_t g_cpu_sess_ctr = 0ULL;
 
 int clm_state_init(const clm_model_t *m, uint32_t max_seq, clm_state_t *st) {
     memset(st, 0, sizeof(*st));
@@ -275,7 +287,20 @@ int clm_state_init(const clm_model_t *m, uint32_t max_seq, clm_state_t *st) {
     st->session_epoch = 1ULL;
     st->session_cycle = 0ULL;
 
-    if (!arakm_harvest_entropy_burst(st->session_state, NULL)) return 0;
+    /* Bind session_state to BOTH live silicon entropy burst AND secret K_model-derived key */
+    uint8_t burst[64], ctr_b[8];
+    if (!arakm_harvest_entropy_burst(burst, NULL)) return 0;
+    store64_le(ctr_b, ++g_cpu_sess_ctr);
+    {
+        arakm_sha3_512_ctx_t sh;
+        arakm_sha3_512_init(&sh);
+        arakm_sha3_512_update(&sh, (const uint8_t *)"CLM-v1-CPU-SESS", 15);
+        arakm_sha3_512_update(&sh, m->session_kdf_key, 32);
+        arakm_sha3_512_update(&sh, burst, 64);
+        arakm_sha3_512_update(&sh, ctr_b, 8);
+        arakm_sha3_512_final(&sh, st->session_state);
+    }
+    arakm_secure_wipe(burst, sizeof(burst));
 
     for (uint32_t l = 0; l < m->hp.n_layer; l++) {
         if (m->layers[l].is_recr) {
@@ -290,8 +315,9 @@ int clm_state_init(const clm_model_t *m, uint32_t max_seq, clm_state_t *st) {
     size_t kv_dim = (size_t)m->hp.n_head_kv * (size_t)m->hp.head_dim;
     st->kv_slot_bytes = 2U * kv_dim * sizeof(float);
     size_t n_kv = (size_t)st->n_full_layers * (size_t)max_seq;
-    st->kv_slots = (clm_enc_slot_t *)calloc(n_kv, sizeof(clm_enc_slot_t));
-    if (!st->kv_slots) return 0;
+    st->kv_slots     = (clm_enc_slot_t *)calloc(n_kv, sizeof(clm_enc_slot_t));
+    st->kv_exp_cycle = (uint64_t *)calloc(n_kv, sizeof(uint64_t));
+    if (!st->kv_slots || !st->kv_exp_cycle) return 0;
     for (size_t i = 0; i < n_kv; i++) {
         st->kv_slots[i].ct = (uint8_t *)malloc(st->kv_slot_bytes);
         st->kv_slots[i].ct_len = st->kv_slot_bytes;
@@ -305,11 +331,14 @@ int clm_state_init(const clm_model_t *m, uint32_t max_seq, clm_state_t *st) {
     st->ssm_conv_bytes = (size_t)(m->hp.ssm_conv_kernel - 1U) * conv_dim * sizeof(float);
 
     size_t n_head_slots = (size_t)st->n_recr_layers * (size_t)st->ssm_n_heads;
-    st->ssm_slots  = (clm_enc_slot_t *)calloc(n_head_slots, sizeof(clm_enc_slot_t));
-    st->conv_slots = (clm_enc_slot_t *)calloc(st->n_recr_layers, sizeof(clm_enc_slot_t));
+    st->ssm_slots      = (clm_enc_slot_t *)calloc(n_head_slots, sizeof(clm_enc_slot_t));
+    st->ssm_exp_cycle  = (uint64_t *)calloc(n_head_slots, sizeof(uint64_t));
+    st->conv_slots     = (clm_enc_slot_t *)calloc(st->n_recr_layers, sizeof(clm_enc_slot_t));
+    st->conv_exp_cycle = (uint64_t *)calloc(st->n_recr_layers, sizeof(uint64_t));
     uint8_t *z_head = (uint8_t *)calloc(1, st->ssm_head_bytes);
     uint8_t *z_conv = (uint8_t *)calloc(1, st->ssm_conv_bytes);
-    if (!st->ssm_slots || !st->conv_slots || !z_head || !z_conv) {
+    if (!st->ssm_slots || !st->ssm_exp_cycle || !st->conv_slots || !st->conv_exp_cycle ||
+        !z_head || !z_conv) {
         free(z_head); free(z_conv); return 0;
     }
 
@@ -318,16 +347,19 @@ int clm_state_init(const clm_model_t *m, uint32_t max_seq, clm_state_t *st) {
         st->conv_slots[s].ct_len = st->ssm_conv_bytes;
         if (!st->conv_slots[s].ct) { free(z_head); free(z_conv); return 0; }
         st->session_cycle += 1ULL;
+        st->conv_exp_cycle[s] = st->session_cycle;
         seal_enc_slot_cycle(st, &st->conv_slots[s], "CLM-CNV", s, 0, st->session_cycle,
                             z_conv, st->ssm_conv_bytes);
         st->ssm_bytes_encrypted += st->ssm_conv_bytes;
 
         for (uint32_t h = 0; h < st->ssm_n_heads; h++) {
-            clm_enc_slot_t *hs = &st->ssm_slots[(size_t)s * st->ssm_n_heads + h];
+            size_t idx = (size_t)s * st->ssm_n_heads + h;
+            clm_enc_slot_t *hs = &st->ssm_slots[idx];
             hs->ct = (uint8_t *)malloc(st->ssm_head_bytes);
             hs->ct_len = st->ssm_head_bytes;
             if (!hs->ct) { free(z_head); free(z_conv); return 0; }
             st->session_cycle += 1ULL;
+            st->ssm_exp_cycle[idx] = st->session_cycle;
             seal_enc_slot_cycle(st, hs, "CLM-SSM", s, h, st->session_cycle,
                                 z_head, st->ssm_head_bytes);
             st->ssm_bytes_encrypted += st->ssm_head_bytes;
@@ -349,6 +381,7 @@ void clm_state_free(clm_state_t *st) {
         }
         free(st->kv_slots);
     }
+    free(st->kv_exp_cycle);
     if (st->ssm_slots) {
         size_t nh = (size_t)st->n_recr_layers * (size_t)st->ssm_n_heads;
         for (size_t i = 0; i < nh; i++) {
@@ -359,6 +392,7 @@ void clm_state_free(clm_state_t *st) {
         }
         free(st->ssm_slots);
     }
+    free(st->ssm_exp_cycle);
     if (st->conv_slots) {
         for (uint32_t s = 0; s < st->n_recr_layers; s++) {
             if (st->conv_slots[s].ct) {
@@ -368,6 +402,7 @@ void clm_state_free(clm_state_t *st) {
         }
         free(st->conv_slots);
     }
+    free(st->conv_exp_cycle);
     arakm_secure_wipe(st, sizeof(*st));
 }
 
@@ -515,8 +550,10 @@ int clm_forward_token(const clm_model_t *m, clm_state_t *st,
             arakm_secure_wipe(knw, sizeof(knw));
 
             int fi = st->layer_to_full[l];
-            clm_enc_slot_t *cur_slot = &st->kv_slots[(size_t)fi * st->max_seq + pos];
+            size_t kv_idx = (size_t)fi * st->max_seq + pos;
+            clm_enc_slot_t *cur_slot = &st->kv_slots[kv_idx];
             st->session_cycle += 1ULL;
+            st->kv_exp_cycle[kv_idx] = st->session_cycle;
             seal_enc_slot_cycle(st, cur_slot, "CLM-KV", (uint32_t)fi, pos, st->session_cycle,
                                 (const uint8_t *)kv_cur, st->kv_slot_bytes);
             st->kv_bytes_encrypted += st->kv_slot_bytes;
@@ -532,8 +569,9 @@ int clm_forward_token(const clm_model_t *m, clm_state_t *st,
 
             for (uint32_t t = 0; t <= pos; t++) {
                 float kv_dec[1024];
-                const clm_enc_slot_t *slot = &st->kv_slots[(size_t)fi * st->max_seq + t];
-                if (!open_enc_slot(st, slot, "CLM-KV", (uint32_t)fi, t,
+                size_t tidx = (size_t)fi * st->max_seq + t;
+                const clm_enc_slot_t *slot = &st->kv_slots[tidx];
+                if (!open_enc_slot(st, slot, "CLM-KV", (uint32_t)fi, t, st->kv_exp_cycle[tidx],
                                    (uint8_t *)kv_dec, st->kv_slot_bytes)) {
                     arakm_secure_wipe(kv_dec, sizeof(kv_dec));
                     ok = 0;
@@ -594,7 +632,7 @@ int clm_forward_token(const clm_model_t *m, clm_state_t *st,
             /* Decrypt layer conv1d history (73.7 KiB), run k=4 conv + SiLU, re-encrypt & scrub */
             int si = st->layer_to_recr[l];
             if (!open_enc_slot(st, &st->conv_slots[si], "CLM-CNV", (uint32_t)si, 0,
-                               (uint8_t *)conv_state, st->ssm_conv_bytes)) {
+                               st->conv_exp_cycle[si], (uint8_t *)conv_state, st->ssm_conv_bytes)) {
                 arakm_secure_wipe(conv_state, st->ssm_conv_bytes);
                 ok = 0;
                 break;
@@ -612,6 +650,7 @@ int clm_forward_token(const clm_model_t *m, clm_state_t *st,
             arakm_secure_wipe(conv_w, 4U * cdim * sizeof(float));
 
             st->session_cycle += 1ULL;
+            st->conv_exp_cycle[si] = st->session_cycle;
             seal_enc_slot_cycle(st, &st->conv_slots[si], "CLM-CNV", (uint32_t)si, 0,
                                 st->session_cycle, (const uint8_t *)conv_state, st->ssm_conv_bytes);
             st->ssm_bytes_encrypted += st->ssm_conv_bytes;
@@ -638,8 +677,9 @@ int clm_forward_token(const clm_model_t *m, clm_state_t *st,
             #endif
             for (uint32_t h = 0; h < H; h++) {
                 float Sh[128 * 128]; /* 64 KiB thread-local stack buffer (zero heap plaintext!) */
-                clm_enc_slot_t *hs = &st->ssm_slots[(size_t)si * H + h];
-                if (!open_enc_slot(st, hs, "CLM-SSM", (uint32_t)si, h,
+                size_t hidx = (size_t)si * H + h;
+                clm_enc_slot_t *hs = &st->ssm_slots[hidx];
+                if (!open_enc_slot(st, hs, "CLM-SSM", (uint32_t)si, h, st->ssm_exp_cycle[hidx],
                                    (uint8_t *)Sh, st->ssm_head_bytes)) {
                     arakm_secure_wipe(Sh, sizeof(Sh));
                     head_fail = 1;
@@ -666,8 +706,10 @@ int clm_forward_token(const clm_model_t *m, clm_state_t *st,
                 }
 
                 /* Re-encrypt this head's 64 KiB state under rotated cycle key & scrub stack */
+                uint64_t next_h_cyc = base_cyc + 1ULL + h;
+                st->ssm_exp_cycle[hidx] = next_h_cyc;
                 seal_enc_slot_cycle(st, hs, "CLM-SSM", (uint32_t)si, h,
-                                    base_cyc + 1ULL + h, (const uint8_t *)Sh, st->ssm_head_bytes);
+                                    next_h_cyc, (const uint8_t *)Sh, st->ssm_head_bytes);
                 arakm_secure_wipe(delta, sizeof(delta));
                 arakm_secure_wipe(Sh, sizeof(Sh));
             }
@@ -794,19 +836,48 @@ void clm_audit_ram_ciphertext(const clm_model_t *m, const clm_state_t *st,
 
 int clm_verify_tamper_resistance(clm_model_t *m, clm_state_t *st,
                                  uint32_t sample_tok, int n_threads) {
-    if (!clm_forward_token(m, st, sample_tok, 0, 0, NULL, n_threads)) return 0;
+    (void)st;
+    /* 1. Independent 1-bit flip inside RAM encrypted SSM head 0 -> MUST fail closed */
+    clm_state_t s1;
+    if (!clm_state_init(m, 8, &s1)) return 0;
+    if (!clm_forward_token(m, &s1, sample_tok, 0, 0, NULL, n_threads)) { clm_state_free(&s1); return 0; }
+    s1.ssm_slots[0].ct[0] ^= 1U;
+    int r_ssm = clm_forward_token(m, &s1, sample_tok, 1, 0, NULL, n_threads);
+    clm_state_free(&s1);
 
-    st->ssm_slots[0].ct[0] ^= 1U;
-    int ssm_tamper_rc = clm_forward_token(m, st, sample_tok, 1, 0, NULL, n_threads);
-    st->ssm_slots[0].ct[0] ^= 1U;
+    /* 2. Independent 1-bit flip inside RAM encrypted Conv1D layer 0 -> MUST fail closed */
+    clm_state_t s2;
+    if (!clm_state_init(m, 8, &s2)) return 0;
+    if (!clm_forward_token(m, &s2, sample_tok, 0, 0, NULL, n_threads)) { clm_state_free(&s2); return 0; }
+    s2.conv_slots[0].ct[0] ^= 1U;
+    int r_conv = clm_forward_token(m, &s2, sample_tok, 1, 0, NULL, n_threads);
+    clm_state_free(&s2);
 
-    st->conv_slots[0].ct[0] ^= 1U;
-    int conv_tamper_rc = clm_forward_token(m, st, sample_tok, 1, 0, NULL, n_threads);
-    st->conv_slots[0].ct[0] ^= 1U;
+    /* 3. Independent 1-bit flip inside RAM encrypted KV slot 0 -> MUST fail closed */
+    clm_state_t s3;
+    if (!clm_state_init(m, 8, &s3)) return 0;
+    if (!clm_forward_token(m, &s3, sample_tok, 0, 0, NULL, n_threads)) { clm_state_free(&s3); return 0; }
+    s3.kv_slots[0].ct[0] ^= 1U;
+    int r_kv = clm_forward_token(m, &s3, sample_tok, 1, 0, NULL, n_threads);
+    clm_state_free(&s3);
 
-    st->kv_slots[0].ct[0] ^= 1U;
-    int kv_tamper_rc = clm_forward_token(m, st, sample_tok, 1, 0, NULL, n_threads);
-    st->kv_slots[0].ct[0] ^= 1U;
+    /* 4. Independent RAM Snapshot Rollback Attack on SSM head 0 -> MUST fail closed */
+    clm_state_t s4;
+    if (!clm_state_init(m, 8, &s4)) return 0;
+    if (!clm_forward_token(m, &s4, sample_tok, 0, 0, NULL, n_threads)) { clm_state_free(&s4); return 0; }
+    uint8_t *snap_ct = (uint8_t *)malloc(s4.ssm_head_bytes);
+    if (!snap_ct) { clm_state_free(&s4); return 0; }
+    memcpy(snap_ct, s4.ssm_slots[0].ct, s4.ssm_head_bytes);
+    clm_enc_slot_t snap_meta = s4.ssm_slots[0];
+    if (!clm_forward_token(m, &s4, sample_tok, 1, 0, NULL, n_threads)) { free(snap_ct); clm_state_free(&s4); return 0; }
+    memcpy(s4.ssm_slots[0].ct, snap_ct, s4.ssm_head_bytes);
+    s4.ssm_slots[0].cycle_id = snap_meta.cycle_id;
+    s4.ssm_slots[0].epoch_id = snap_meta.epoch_id;
+    memcpy(s4.ssm_slots[0].nonce, snap_meta.nonce, 12);
+    memcpy(s4.ssm_slots[0].tag,   snap_meta.tag,   16);
+    free(snap_ct);
+    int r_rb = clm_forward_token(m, &s4, sample_tok, 2, 0, NULL, n_threads);
+    clm_state_free(&s4);
 
-    return (ssm_tamper_rc == 0) && (conv_tamper_rc == 0) && (kv_tamper_rc == 0);
+    return (r_ssm == 0) && (r_conv == 0) && (r_kv == 0) && (r_rb == 0);
 }

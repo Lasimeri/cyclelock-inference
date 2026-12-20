@@ -62,7 +62,7 @@ int main(int argc, char **argv) {
         int ok = clm_verify_tamper_resistance(&m, &st, 785, threads);
         clm_state_free(&st);
         clm_model_free(&m);
-        fprintf(stderr, "CLM_TAMPER_VERIFY: %s (1-bit SSM head + 1-bit Conv1D + 1-bit KV flips all fail-closed)\n",
+        fprintf(stderr, "CLM_TAMPER_VERIFY: %s (1-bit SSM + Conv1D + KV flips + Snapshot Rollback all fail-closed)\n",
                 ok ? "PASS" : "FAIL");
         return ok ? 0 : 4;
     }
